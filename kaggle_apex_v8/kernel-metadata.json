@@ -1,0 +1,18 @@
+{
+  "id": "nttv000/hvac-apex-v8-optimized",
+  "title": "HVAC Apex V8 Optimized",
+  "code_file": "HVAC_APEX_Submission_V8.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": false,
+  "keywords": ["hvac", "rls", "mpc"],
+  "dataset_sources": [],
+  "kernel_sources": [],
+  "competition_sources": [
+    "neurips-2026-smart-buildings"
+  ],
+  "model_sources": []
+}
