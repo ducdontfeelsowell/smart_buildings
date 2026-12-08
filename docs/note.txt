@@ -1,0 +1,100 @@
+## Problem settings:
+- AHU: controls airflow circulation to the zones in its responsibility. It has limit to how much air to recirculate (i.e. reuse indoor air) which is 70%. That means at least 30% air must be from outside. This pipeline system has capacity and depends on the AHU's fan pressure. Outside air may increases heating or cooling demand, depending on outdoor temperature. However, cool outdoor air can provide free cooling.
+- VAV: each zone has one. The VAV is responsible for bringing in airflow from the AHU's circulation pipeline (the damper), and heating the air if needed (heating coil). It can control how much air a zone receives, but it depends on the AHU's fan pressure and total capacity. Thus, zones' airflow decisions aren't completely independent, they share a same "pool" of air. The damper must be open 10% at minimum. The reheat coils can only heat up air and cannot cool the air below what the AHU supplies.
+- Heating plant: circulates hot water to VAVs' reaheat coils, uses pumps to do so.
+
+=> Comfort:
+Occupancy count affects how much comfort matters to the reward. More occupants -> more penalties. Eco vs Comfort mode is schedule's decision, not agent decision. In the end, control decision depends on occupancy count of zones and their given comfort ranges. For more details of what control decision depends on, see agent's observation space.
+
+-> Cost:
+All electricity and natural-gas uses cost carbon emissions. Yet, penalized separately from energy cost. However, carbon amount depends on each energy source's emissions model -> energy cost and emissions aren't 1:1 conversion.
+
+-> Observation:
+- Per zone: air temperature, current heating/cooling setpoints, damper position, reheat valve position, airflow setpoint
+- Per air handler: supply-air temperature, static pressure, airflow (sensed + setpoints), recirculation, cooling-request count, fan run status
+- Hot-water system: supply water temperature (sensed + setpoint)
+- Building-level occupancy count and comfort-schedule flags (in comfort mode now / soon)
+- Outside air temperature
+- Time of day and day of week (cyclically encoded)
+Note: It is BUILDING-LEVEL occupancy count. Agent does NOT know exact count of each zone, while the reward still calculates using zone-level occupancy.
+
+
+## Here are the main places to follow. The schedule settings are in the generated scenario config; the Python files implement how those settings affect the simulation.
+
+**Schedule and occupancy**
+
+- [The Atlanta scenario’s `config.yaml`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/training_scenarios/building_train_1/atlanta_2/config.yaml:55) lists its comfort/eco temperature bands and schedule hours.
+- [`SetpointSchedule`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/setpoint_schedule.py:77) decides whether the current time is comfort or eco mode. [`get_temperature_window`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/setpoint_schedule.py:114) returns that mode’s temperature band.
+- [`_sum_zone_productivities`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/reward/base_setpoint_energy_carbon_reward.py:37) calculates comfort-related productivity using each zone’s occupancy and temperature. This is where occupancy affects the reward.
+
+**HVAC equipment and simulation**
+
+- [`AirHandler`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/air_handler.py:17) models the AHU. [`get_supply_air_temp`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/air_handler.py:271) shows how it mixes return and outdoor air and cools when needed.
+- [`Vav.update_settings`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/vav.py:454) applies zone damper and reheat commands. [`compute_energy_applied_to_zone`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/vav.py:415) shows how airflow and reheat affect the zone.
+- [`HotWaterSystem`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/hot_water_system.py:75) manages the pump and heat source; [`Boiler`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/boiler.py:15) and [`WaterPump`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/pump.py:13) model those parts.
+- [`Simulator.execute_step_sim`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/simulator.py:157) is a good place to see how the simulator combines the zone, AHU, and hot-water calculations during a step.
+
+**Weather scheduling**
+GPT's answer:
+"Yes. Weather is driven by a **recorded data replay**, not chosen by the policy.
+
+For your run, [`atlanta_2.yaml`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/weather/atlanta_2.yaml:1) selects Atlanta’s CSV and a start timestamp of **March 5, 2023**. The generated scenario config carries that choice through to [`ReplayWeatherController`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/weather_controller.py:173), which reads the CSV and supplies weather for each simulated step. The simulator requests the current outside temperature in [`execute_step_sim`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/simulator.py:153).
+
+To follow the setup end to end:
+
+- **Which weather file and start time:** [`atlanta_2.yaml`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/weather/atlanta_2.yaml:1)
+- **How the scenario configures replay:** [`scenario_generator.py`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/utils/scenario_generator.py:805)
+- **How recorded weather is loaded and queried:** [`weather_controller.py`](C:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/simulator/weather_controller.py:210)
+
+So `atlanta_2` identifies a recorded weather window for that scenario; it doesn’t mean the weather changes to a new strip each month."
+
+
+
+QUESTIONS:
+- 1st:
+Is there inter-floor heat sharing? Do outer zones lose heat due to outdoor environment (thermal adjacency with outdoor)?
+Why the provided base feature widths? Is it embedding dimension?
+And a few functions in topology.py too.
+
+- 2nd:
+Why are most inputs/outputs are dict type? Due to parallelization and graph format?
+HVAC-GRACE uses GNNs in gates (instead of standard MLPs). What if I pass each node through a shared GRU? (might have some memories problem though, each node requires separate memory)
+
+- 3rd:
+Where are objective functions of each network? If only one single objective function is at the end, how can I apply additional signals for each network?
+
+
+
+### 1. Where to Modify the Objective Function
+
+- **Training reward / reward shaping** (recommended place — does not touch official evaluation scoring):
+  - [trainer.py:L213-L223](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/rl/trainer.py#L213-L223): right after `next_obs, reward, terminated, truncated, _info = rt.env.step(env_action)`.
+  - You have direct access to `rt.obs`, `next_obs`, `env_action`, `_info`, and parsed physical values via `rt.graph_builder.obs_adapter.parse(next_obs)` (zone temps in Kelvin, setpoints, `comfort_mode_now`, etc.) to add shaping terms or custom penalties before `traj.add(...)`.
+- **PPO optimization objective** (policy loss, value loss, entropy bonus):
+  - [ppo.py:L187-L222](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/rl/ppo.py#L187-L222) (`pg_loss`, `v_loss`, `mean_ent`, combined at [L220](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/rl/ppo.py#L220)).
+- **Simulator's built-in reward function** (reference only — don't alter if you want scores comparable to the leaderboard):
+  - [setpoint_energy_carbon_regret.py](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/reward/setpoint_energy_carbon_regret.py).
+
+---
+
+### 2. How to Apply Hardcoded Rules / Action Overrides / Constraints
+
+There are two clean places depending on whether the rule should apply **after** sampling or **inside** the policy distribution:
+
+1. **Post-output safety clamp / override (applies identically to both training and evaluation):**
+   - [action_adapter.py](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/competition/action_adapter.py) inside `CompetitionActionAdapter.assemble(entity_actions)` (called at [trainer.py:L212](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/rl/trainer.py#L212) and [policy.py:L205](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/policy.py#L205)).
+   - If a rule depends on the current state (e.g., *"force AHU OFF when `comfort_mode_now == 0` and `comfort_mode_soon == 0`"*), pass `parsed_obs` (from `graph_builder.obs_adapter.parse(obs)`) into `assemble(...)` and override `ahu_discrete`, `hws_discrete`, or clamp `cont[idx]` before returning the action dict.
+   - *Note:* Post-sampling overrides change what the simulator executes, while PPO still computes `log_prob` on the pre-override sample. That's fine for hard safety clamps/masks; for stronger policy alignment, pair with option 2.
+2. **Pre-sampling logit/bound masking (policy learns with the constraint in its gradients):**
+   - Modify `PolicyHeadOutputs` (e.g., set `ahu_discrete_logits` to `-1e9` or `+1e9` to force OFF/ON, or shift/clip `mu`) right before `HybridHVACDistribution(head_outputs, ...)` in [hvac_grace.py:L255-L270](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/models/hvac_grace.py#L255-L270).
+
+---
+
+### 3. Does the Live Environment Tell Comfort vs. Eco Mode?
+
+**Yes — directly in every live `obs` vector** ([environment.py:L1337-L1343](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/smart_buildings/smart_control/environment/environment.py#L1337-L1343)):
+- **`comfort_mode_now`**: `1.0` = Comfort (occupied) mode, `0.0` = Eco (unoccupied setback) mode.
+- **`comfort_mode_soon`**: `1.0` = Comfort mode is starting soon (pre-conditioning lookahead), `0.0` otherwise.
+- **`num_occupants`**: current normalized building occupancy.
+
+All three are already parsed into `ParsedObservation.comfort_mode_now`, `comfort_mode_soon`, and `num_occupants_norm` in [observation_adapter.py:L79-L81](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/competition/observation_adapter.py#L79-L81) and fed into the `outdoor` node features in [features.py](file:///c:/Users/admin/PycharmProjects/Smart_Buildings/proposal_model/graph/features.py).

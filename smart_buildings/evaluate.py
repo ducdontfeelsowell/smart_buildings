@@ -99,6 +99,14 @@ POLICY_MAP: dict[str, type[Any]] = {
     "all_off": AllOffPolicy,
 }
 
+# Optional integration wrapper for proposal_model (keeps smart_buildings usable without torch).
+try:
+    from proposal_model.policy import HVACGracePolicy as _HVACGracePolicy
+
+    POLICY_MAP["hvac_grace"] = _HVACGracePolicy
+except ImportError:
+    pass
+
 DEFAULT_SCENARIOS_DIR = Path("smart_buildings/training_scenarios")
 DEFAULT_RESULTS_DIR = Path("smart_buildings/results")
 DEFAULT_BUILDINGS_DIR = Path("smart_buildings/buildings")

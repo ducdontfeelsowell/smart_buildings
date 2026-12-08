@@ -1,0 +1,24 @@
+{
+  "global_step": 32,
+  "updates": 1,
+  "latest_checkpoint": "proposal_model\\checkpoints\\hvac_grace_latest.pt",
+  "best_checkpoint": "proposal_model\\checkpoints\\hvac_grace_best.pt",
+  "best_mean_step_reward": -0.05134744953465997,
+  "history": [
+    {
+      "update": 1,
+      "global_step": 32,
+      "mean_step_reward": -0.05134744953465997,
+      "scenarios": [
+        "building_train_1/fairbanks_1",
+        "building_train_8/atlanta_1"
+      ],
+      "elapsed_sec": 69.92712020874023,
+      "policy_loss": -0.015175610780715942,
+      "value_loss": 0.04393917694687843,
+      "entropy": 0.5938766747713089,
+      "approx_kl": 0.0009945910423994064,
+      "clip_fraction": 0.0
+    }
+  ]
+}

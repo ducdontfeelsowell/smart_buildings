@@ -34,6 +34,8 @@ dependencies = [
     "importlib_resources==7.1.0",
     "imageio==2.37.3",
     "tqdm==4.67.3",
+    "pandas-stubs~=2.3.3",
+    "ipykernel>=7.4.0",
 ]
 
 [project.optional-dependencies]
