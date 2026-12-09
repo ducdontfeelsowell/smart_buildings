@@ -345,3 +345,240 @@ class HVACGraceModel(nn.Module):
             torch.stack(entropies, dim=0),
             torch.stack(values, dim=0),
         )
+
+    def evaluate_sequences_batched(
+        self,
+        chunk_node_features: Sequence[Sequence[Mapping[str, torch.Tensor]]],
+        chunk_edge_indices: Sequence[Mapping[tuple[str, str, str], torch.Tensor]],
+        chunk_edge_attrs: Sequence[Mapping[tuple[str, str, str], torch.Tensor]],
+        chunk_num_nodes: Sequence[Mapping[str, int]],
+        chunk_actions: Sequence[Sequence[HybridActionSample]],
+        chunk_dones: Sequence[Sequence[bool]],
+        chunk_initial_hiddens: Sequence[HiddenStateDict],
+        chunk_topologies: Sequence[StaticBuildingTopology | None],
+        chunk_burn_in_node_features: Sequence[Sequence[Mapping[str, torch.Tensor]]] | None = None,
+        chunk_burn_in_dones: Sequence[Sequence[bool]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Disjoint-union batched `evaluate_sequence` over `B` equal-length chunks.
+
+        Merges all `B` graphs (even from different buildings with different zone/AHU
+        counts) into a single block-diagonal disjoint graph per timestep so Stage 1
+        encoders, Stage 2 GraphGRU message passing, Stage 3 policy heads, and the
+        GraphCritic execute in batched tensor ops. Mathematically equivalent to
+        running `evaluate_sequence` independently on each chunk.
+
+        Returns:
+            `(log_probs [B, T], entropies [B, T], values [B, T])`
+        """
+        B = len(chunk_node_features)
+        T = len(chunk_node_features[0])
+        device = next(self.parameters()).device
+
+        # 1. Precompute per-chunk node offsets and disjoint block-diagonal edges ONCE.
+        offsets: list[dict[str, int]] = []
+        running: dict[str, int] = {nt: 0 for nt in self.node_types}
+        for b in range(B):
+            off_b: dict[str, int] = {}
+            for nt in self.node_types:
+                off_b[nt] = running[nt]
+                running[nt] += int(chunk_num_nodes[b].get(nt, 0))
+            offsets.append(off_b)
+
+        batched_edge_index: dict[tuple[str, str, str], torch.Tensor] = {}
+        batched_edge_attr: dict[tuple[str, str, str], torch.Tensor] = {}
+        for et in self.edge_types:
+            src_nt, _, dst_nt = et
+            ei_parts: list[torch.Tensor] = []
+            ea_parts: list[torch.Tensor] = []
+            has_attr = False
+            for b in range(B):
+                ei = chunk_edge_indices[b].get(et)
+                if ei is None or ei.numel() == 0:
+                    continue
+                src_off = offsets[b][src_nt]
+                dst_off = offsets[b][dst_nt]
+                if src_off == 0 and dst_off == 0:
+                    ei_parts.append(ei)
+                else:
+                    shift = torch.tensor([[src_off], [dst_off]], dtype=ei.dtype, device=ei.device)
+                    ei_parts.append(ei + shift)
+                ea = chunk_edge_attrs[b].get(et)
+                if ea is not None and ea.numel() > 0:
+                    has_attr = True
+                    ea_parts.append(ea)
+            if ei_parts:
+                batched_edge_index[et] = torch.cat(ei_parts, dim=1)
+                if has_attr and len(ea_parts) == len(ei_parts):
+                    batched_edge_attr[et] = torch.cat(ea_parts, dim=0)
+            else:
+                batched_edge_index[et] = torch.zeros((2, 0), dtype=torch.long, device=device)
+
+        # Concatenate initial hidden states along node axis (-2).
+        hidden: HiddenStateDict = {}
+        for nt in self.node_types:
+            parts = [chunk_initial_hiddens[b][nt] for b in range(B) if nt in chunk_initial_hiddens[b]]
+            if parts:
+                hidden[nt] = torch.cat(parts, dim=-2)
+
+        def _reset_done_chunks(h_dict: HiddenStateDict, reset_flags: Sequence[bool]) -> HiddenStateDict:
+            if not any(reset_flags):
+                return h_dict
+            out: HiddenStateDict = {}
+            for nt, h in h_dict.items():
+                if h.shape[-2] == 0:
+                    out[nt] = h
+                    continue
+                mask_shape = [1] * h.ndim
+                mask_shape[-2] = h.shape[-2]
+                keep = torch.ones(mask_shape, dtype=h.dtype, device=h.device)
+                for b, do_reset in enumerate(reset_flags):
+                    if do_reset:
+                        n_b = int(chunk_num_nodes[b].get(nt, 0))
+                        if n_b > 0:
+                            s = offsets[b][nt]
+                            keep[..., s : s + n_b, :] = 0.0
+                out[nt] = h * keep
+            return out
+
+        def _cat_features(feats_seq: Sequence[Sequence[Mapping[str, torch.Tensor]]], t_idx: int) -> dict[str, torch.Tensor]:
+            merged: dict[str, torch.Tensor] = {}
+            for nt in self.node_types:
+                parts = [feats_seq[b][t_idx][nt] for b in range(B) if nt in feats_seq[b][t_idx]]
+                if parts:
+                    merged[nt] = torch.cat(parts, dim=0)
+            return merged
+
+        # 2. Optional no_grad burn-in warmup.
+        if chunk_burn_in_node_features is not None and len(chunk_burn_in_node_features[0]) > 0:
+            T_bi = len(chunk_burn_in_node_features[0])
+            with torch.no_grad():
+                for t in range(T_bi):
+                    if t > 0 and chunk_burn_in_dones is not None:
+                        hidden = _reset_done_chunks(
+                            hidden, [chunk_burn_in_dones[b][t - 1] for b in range(B)]
+                        )
+                    x_t = self.input_encoders(_cat_features(chunk_burn_in_node_features, t))
+                    _, hidden = self.graph_gru(
+                        x_t, batched_edge_index, hidden, edge_attr=batched_edge_attr
+                    )
+                if chunk_burn_in_dones is not None:
+                    hidden = _reset_done_chunks(
+                        hidden, [chunk_burn_in_dones[b][-1] for b in range(B)]
+                    )
+            hidden = {nt: h.detach() for nt, h in hidden.items()}
+
+        # Precompute AHU and HWS per-chunk counts (handles both node and fallback pooling modes).
+        ahu_counts = [
+            int(chunk_num_nodes[b].get(NODE_AHU, 0))
+            if NODE_AHU in hidden
+            else (chunk_topologies[b].num_ahus if chunk_topologies[b] is not None else 0)
+            for b in range(B)
+        ]
+        hws_counts = [
+            int(chunk_num_nodes[b].get(NODE_HWS, 0))
+            if (NODE_HWS in hidden and int(chunk_num_nodes[b].get(NODE_HWS, 0)) > 0)
+            else 1
+            for b in range(B)
+        ]
+
+        # 3. Main BPTT unroll across T timesteps.
+        lp_steps: list[torch.Tensor] = []
+        ent_steps: list[torch.Tensor] = []
+        val_steps: list[torch.Tensor] = []
+
+        for t in range(T):
+            if t > 0:
+                hidden = _reset_done_chunks(
+                    hidden, [chunk_dones[b][t - 1] for b in range(B)]
+                )
+
+            x_t = self.input_encoders(_cat_features(chunk_node_features, t))
+            h_t, hidden = self.graph_gru(
+                x_t, batched_edge_index, hidden, edge_attr=batched_edge_attr
+            )
+
+            # Batched Stage 3 policy heads
+            h_zones_all = h_t[NODE_CONDITIONED_ZONE]
+            zone_mu_all, zone_log_std_all = self.zone_policy_head(h_zones_all)
+
+            if NODE_AHU in h_t:
+                h_ahu_all = h_t[NODE_AHU]
+            else:
+                ahu_parts = []
+                for b in range(B):
+                    z_off = offsets[b][NODE_CONDITIONED_ZONE]
+                    z_cnt = int(chunk_num_nodes[b].get(NODE_CONDITIONED_ZONE, 0))
+                    h_z_b = h_zones_all[z_off : z_off + z_cnt]
+                    if chunk_topologies[b] is not None:
+                        ahu_parts.append(self._pool_ahu_representations_from_zones(h_z_b, chunk_topologies[b]))
+                    else:
+                        ahu_parts.append(h_zones_all.new_zeros((0, self.model_config.hidden_dim)))
+                h_ahu_all = torch.cat(ahu_parts, dim=0) if ahu_parts else h_zones_all.new_zeros((0, self.model_config.hidden_dim))
+            ahu_mu_all, ahu_log_std_all, ahu_logits_all = self.ahu_policy_head(h_ahu_all)
+
+            if NODE_HWS in h_t and all(int(chunk_num_nodes[b].get(NODE_HWS, 0)) > 0 for b in range(B)):
+                h_hws_all = h_t[NODE_HWS]
+            else:
+                hws_parts = []
+                for b in range(B):
+                    hws_cnt = int(chunk_num_nodes[b].get(NODE_HWS, 0))
+                    if NODE_HWS in h_t and hws_cnt > 0:
+                        h_off = offsets[b][NODE_HWS]
+                        hws_parts.append(h_t[NODE_HWS][h_off : h_off + hws_cnt])
+                    else:
+                        z_off = offsets[b][NODE_CONDITIONED_ZONE]
+                        z_cnt = int(chunk_num_nodes[b].get(NODE_CONDITIONED_ZONE, 0))
+                        h_z_b = h_zones_all[z_off : z_off + z_cnt]
+                        hws_parts.append(
+                            h_z_b.mean(dim=0, keepdim=True)
+                            if z_cnt > 0
+                            else h_zones_all.new_zeros((1, self.model_config.hidden_dim))
+                        )
+                h_hws_all = torch.cat(hws_parts, dim=0)
+            hws_mu_all, hws_log_std_all, hws_logits_all = self.hws_policy_head(h_hws_all)
+
+            # Batched Critic readout -> [B]
+            vals_t = self.critic.forward_batched(h_t, chunk_num_nodes)
+            val_steps.append(vals_t)
+
+            # Per-chunk log_prob & entropy from zero-copy head slices
+            lp_b_list: list[torch.Tensor] = []
+            ent_b_list: list[torch.Tensor] = []
+            ahu_off = 0
+            hws_off = 0
+            for b in range(B):
+                z_off = offsets[b][NODE_CONDITIONED_ZONE]
+                z_cnt = int(chunk_num_nodes[b].get(NODE_CONDITIONED_ZONE, 0))
+                a_cnt = ahu_counts[b]
+                w_cnt = hws_counts[b]
+
+                out_b = PolicyHeadOutputs(
+                    zone_mu=zone_mu_all[z_off : z_off + z_cnt],
+                    zone_log_std=zone_log_std_all[z_off : z_off + z_cnt],
+                    ahu_mu=ahu_mu_all[ahu_off : ahu_off + a_cnt],
+                    ahu_log_std=ahu_log_std_all[ahu_off : ahu_off + a_cnt],
+                    ahu_discrete_logits=ahu_logits_all[ahu_off : ahu_off + a_cnt],
+                    hws_mu=hws_mu_all[hws_off : hws_off + w_cnt],
+                    hws_log_std=hws_log_std_all[hws_off : hws_off + w_cnt],
+                    hws_discrete_logits=hws_logits_all[hws_off : hws_off + w_cnt],
+                )
+                ahu_off += a_cnt
+                hws_off += w_cnt
+
+                dist_b = HybridHVACDistribution(
+                    out_b,
+                    mask_off_continuous_actions=self.model_config.mask_off_continuous_actions,
+                )
+                act_b = chunk_actions[b][t]
+                lp_b_list.append(dist_b.log_prob(act_b))
+                ent_b_list.append(dist_b.entropy(mean_per_dim=True, sample=act_b))
+
+            lp_steps.append(torch.stack(lp_b_list, dim=0))
+            ent_steps.append(torch.stack(ent_b_list, dim=0))
+
+        # Stack [T, B] -> transpose to [B, T]
+        return (
+            torch.stack(lp_steps, dim=0).transpose(0, 1),
+            torch.stack(ent_steps, dim=0).transpose(0, 1),
+            torch.stack(val_steps, dim=0).transpose(0, 1),
+        )

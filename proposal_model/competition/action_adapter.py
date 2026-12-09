@@ -21,6 +21,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from proposal_model.competition.observation_adapter import ParsedObservation
+from proposal_model.config import RulesConfig
 from proposal_model.graph.schema import StaticBuildingTopology
 
 DAMPER_FIELD = "supply_air_damper_percentage_command"
@@ -58,9 +60,11 @@ class CompetitionActionAdapter:
         building_meta_data: Mapping[str, Any],
         action_spec: Mapping[str, Any],
         topology: StaticBuildingTopology,
+        rules_config: RulesConfig | None = None,
     ) -> None:
         self.topology = topology
         self.action_spec = action_spec
+        self.rules_config = rules_config
 
         # Authoritative dimensions from action_spec (verified against metadata).
         self.n_continuous = int(action_spec["continuous_action"].shape[0])
@@ -185,13 +189,88 @@ class CompetitionActionAdapter:
             return x.detach().cpu().numpy().astype(dtype, copy=False)
         return np.asarray(x, dtype=dtype)
 
-    def assemble(self, entity_actions: EntityActions) -> dict[str, np.ndarray]:
+    def _apply_tier1_interlocks(
+        self,
+        zone_c: np.ndarray,
+        ahu_d: np.ndarray,
+        hws_d: np.ndarray,
+        parsed_obs: ParsedObservation,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Apply Tier 1 physics interlocks (documented in `proposal_model/RULES.md`)."""
+        assert self.rules_config is not None
+        rc = self.rules_config
+        zone_c = zone_c.copy()
+        ahu_d = ahu_d.copy()
+        hws_d = hws_d.copy()
+
+        z_temp = parsed_obs.zone_temp_kelvin
+        z_heat = parsed_obs.zone_heat_sp_kelvin
+        z_cool = parsed_obs.zone_cool_sp_kelvin
+        n_zones = min(zone_c.shape[0], len(z_temp), len(z_heat), len(z_cool))
+
+        # Rule T1-1: VAV anti-fighting — close reheat valve when zone is above heating setpoint + margin.
+        if rc.vav_no_reheat_when_warm and n_zones > 0 and zone_c.shape[1] >= 2:
+            valid = np.isfinite(z_temp[:n_zones]) & np.isfinite(z_heat[:n_zones])
+            warm_mask = valid & (z_temp[:n_zones] > (z_heat[:n_zones] + float(rc.reheat_warm_margin_k)))
+            zone_c[:n_zones, 1] = np.where(warm_mask, self.cont_low, zone_c[:n_zones, 1])
+
+        # Rule T1-2: HWS shutoff when zero VAVs call for reheat and all zones are >= heating setpoint.
+        if rc.hws_off_when_no_reheat_demand and n_zones > 0 and hws_d.size > 0 and zone_c.shape[1] >= 2:
+            valid = np.isfinite(z_temp[:n_zones]) & np.isfinite(z_heat[:n_zones])
+            all_reheat_closed = bool(np.all(zone_c[:n_zones, 1] <= float(rc.reheat_closed_threshold)))
+            all_above_heat_sp = bool(np.all(valid & (z_temp[:n_zones] >= z_heat[:n_zones])))
+            if all_reheat_closed and all_above_heat_sp:
+                hws_d[0] = 0
+
+        # Rule T1-3: Eco-mode AHU idle shutoff (leaves comfort_mode_soon == 1 unmasked for pre-conditioning).
+        if (
+            rc.ahu_off_in_eco_when_in_band
+            and parsed_obs.comfort_mode_now < 0.5
+            and parsed_obs.comfort_mode_soon < 0.5
+            and self.num_ahus > 0
+            and n_zones > 0
+        ):
+            for ahu_idx in range(min(self.num_ahus, ahu_d.size)):
+                served = self.topology.ahu_to_zone_indices.get(ahu_idx, ())
+                if not served:
+                    continue
+                idx_arr = np.asarray([z for z in served if z < n_zones], dtype=np.int64)
+                if idx_arr.size == 0:
+                    continue
+                t_s = z_temp[idx_arr]
+                lo_s = z_heat[idx_arr]
+                hi_s = z_cool[idx_arr]
+                valid_band = (
+                    np.isfinite(t_s)
+                    & np.isfinite(lo_s)
+                    & np.isfinite(hi_s)
+                    & (hi_s > lo_s)
+                )
+                if bool(np.all(valid_band & (t_s >= lo_s) & (t_s <= hi_s))):
+                    ahu_d[ahu_idx] = 0
+
+        return zone_c, ahu_d, hws_d
+
+    def assemble(
+        self,
+        entity_actions: EntityActions,
+        parsed_obs: ParsedObservation | None = None,
+    ) -> dict[str, np.ndarray]:
         """Scatter entity-level policy outputs into a validated simulator action dict."""
         zone_c = self._to_numpy(entity_actions.zone_continuous, np.float32)
         ahu_c = self._to_numpy(entity_actions.ahu_continuous, np.float32)
         ahu_d = self._to_numpy(entity_actions.ahu_discrete, np.int32).reshape(-1)
         hws_c = self._to_numpy(entity_actions.hws_continuous, np.float32).reshape(-1)
         hws_d = self._to_numpy(entity_actions.hws_discrete, np.int32).reshape(-1)
+
+        if (
+            self.rules_config is not None
+            and self.rules_config.enable_tier1_interlocks
+            and parsed_obs is not None
+        ):
+            zone_c, ahu_d, hws_d = self._apply_tier1_interlocks(
+                zone_c, ahu_d, hws_d, parsed_obs
+            )
 
         # Initialize to -1.0 (rest / minimum) rather than 0.0 (mid-range) so no actuator
         # accidentally sits half-open if an unexpected extra slot exists.
@@ -228,6 +307,54 @@ class CompetitionActionAdapter:
             continuous[self._reheat_act_arr] = zone_c[self._reheat_node_arr, 1]
 
         return self.validate({"continuous_action": continuous, "discrete_action": discrete})
+
+    def disassemble(self, env_action: Mapping[str, Any]) -> EntityActions:
+        """Inverse of `assemble`: gather a flat simulator action dict into `EntityActions`.
+
+        Used by Behavior Cloning (`proposal_model/rl/bc.py`) to convert expert
+        controller outputs (e.g., `PIDWaterResetPolicy`) into entity-aligned targets.
+        """
+        continuous = np.asarray(env_action["continuous_action"], dtype=np.float32).reshape(-1)
+        discrete = np.asarray(env_action["discrete_action"], dtype=np.int32).reshape(-1)
+
+        V = self.topology.num_zones
+        K = self.num_ahus
+
+        zone_c = np.full((V, 2), self.cont_low, dtype=np.float32)
+        if len(self._damper_act_arr) > 0:
+            zone_c[self._damper_node_arr, 0] = continuous[self._damper_act_arr]
+        if len(self._reheat_act_arr) > 0:
+            zone_c[self._reheat_node_arr, 1] = continuous[self._reheat_act_arr]
+
+        ahu_c = np.full((K, 3), self.cont_low, dtype=np.float32)
+        for i, idx in enumerate(self.temp_indices):
+            ahu_c[i, 0] = continuous[idx]
+        for i, idx in enumerate(self.ahu_pressure_indices):
+            ahu_c[i, 1] = continuous[idx]
+        for i, idx in enumerate(self.recirculation_indices):
+            ahu_c[i, 2] = continuous[idx]
+
+        ahu_d = np.zeros((K,), dtype=np.int32)
+        for i, idx in enumerate(self.ahu_discrete_indices):
+            ahu_d[i] = discrete[idx]
+
+        hws_c = np.full((2,), self.cont_low, dtype=np.float32)
+        if self.hws_temp_idx is not None:
+            hws_c[0] = continuous[self.hws_temp_idx]
+        if self.hws_pressure_idx is not None:
+            hws_c[1] = continuous[self.hws_pressure_idx]
+
+        hws_d = np.zeros((1,), dtype=np.int32)
+        if self.hws_discrete_idx is not None:
+            hws_d[0] = discrete[self.hws_discrete_idx]
+
+        return EntityActions(
+            zone_continuous=zone_c,
+            ahu_continuous=ahu_c,
+            ahu_discrete=ahu_d,
+            hws_continuous=hws_c,
+            hws_discrete=hws_d,
+        )
 
     def validate(self, action: Mapping[str, Any]) -> dict[str, np.ndarray]:
         """Validate shapes, dtypes, finiteness, and bounds against `action_spec`."""

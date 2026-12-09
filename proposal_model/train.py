@@ -62,6 +62,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="hvac_grace_latest.pt",
         help="Filename for latest checkpoint inside checkpoint-dir.",
     )
+    parser.add_argument(
+        "--init-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional saved .pt checkpoint to initialize model weights (e.g. hvac_grace_bc.pt).",
+    )
 
     # Model hyperparameters (None = inherit from proposal_model/config.py)
     parser.add_argument("--hidden-dim", type=int, default=None)
@@ -165,6 +171,7 @@ def main(argv: list[str] | None = None) -> dict:
         scenario_dirs=scenario_dirs,
         config=config,
         checkpoint_dir=args.checkpoint_dir,
+        init_checkpoint=args.init_checkpoint,
     )
     summary = trainer.train(
         total_timesteps=config.ppo.total_timesteps,

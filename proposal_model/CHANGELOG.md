@@ -4,6 +4,89 @@ Central record of architectural, graph-construction, and training modifications 
 
 ---
 
+## 2026-12-09 (Part 8) — Tuned `config.py` Defaults (GAT Aggregation & PPO Settings)
+
+### Summary
+Updated default hyperparameters in `proposal_model/config.py` for stronger multi-building learning and faster throughput:
+- `ModelConfig.aggregation`: `"mean"` → `"gat"` (`gat_heads = 4`).
+- `PPOConfig.clip_vloss`: `True` → `False` (removes `±0.2` value clipping bottleneck on raw simulator return magnitudes).
+- `PPOConfig.max_episode_steps`: `288` → `2016` (1 full week so training covers weekday + weekend Eco/Comfort transitions while keeping `rollout_steps = 288`).
+- `PPOConfig.update_epochs`: `4` → `3`, `PPOConfig.chunks_per_minibatch`: `4` → `8`, `PPOConfig.num_rollout_workers`: `2` → `4` (keeping `ent_coef = 0.01`).
+
+---
+
+## 2026-12-09 (Part 7) — Disjoint-Graph Minibatching & Parallel CPU Rollout Workers
+
+### Summary
+Added two mathematically equivalent training speedups (configurable in `PPOConfig`, both enabled by default):
+- **Disjoint-graph minibatching (`use_disjoint_batching: bool = True`)**: merges equal-length trajectory chunks in a PPO minibatch (even across different buildings with different zone/AHU counts) into a single block-diagonal disjoint union graph per timestep so Stage 1 encoders, Stage 2 GraphGRU, Stage 3 policy heads, and `GraphCritic` run in batched tensor ops.
+- **Parallel CPU rollout workers (`num_rollout_workers: int = 2`)**: persistent `multiprocessing` (`spawn`) worker pool that caches `_ScenarioRuntime` environments per worker and steps multiple scenarios concurrently across CPU cores (`<= 1` disables multiprocessing).
+
+### New Configuration Switches (`PPOConfig` in `proposal_model/config.py`)
+| Option | Default | Effect |
+| --- | :---: | --- |
+| `use_disjoint_batching` | `True` | Batches minibatch chunks into one disjoint union graph per timestep during PPO updates. |
+| `num_rollout_workers` | `2` | Number of persistent CPU rollout worker processes (`<= 1` runs sequentially in-process). |
+
+### Files Modified
+- `proposal_model/config.py`: Added `use_disjoint_batching` and `num_rollout_workers` to `PPOConfig`.
+- `proposal_model/graph/builder.py`: Exposed `static_edge_index` and `static_edge_attr` read-only properties.
+- `proposal_model/models/critic.py`: Added `GraphCritic.forward_batched(...)` for exact per-graph batched critic evaluation in both `"additive"` and `"monolithic"` modes.
+- `proposal_model/models/hvac_grace.py`: Added `HVACGraceModel.evaluate_sequences_batched(...)` with disjoint union edges, per-chunk `done` resets, and optional burn-in.
+- `proposal_model/rl/ppo.py`: Wired disjoint-graph minibatching into `RecurrentPPOUpdater._update_minibatch`.
+- `proposal_model/rl/trainer.py`: Added `_rollout_worker_loop` and `_ParallelRolloutPool` for parallel multi-scenario rollout collection with clean `finally:` shutdown.
+- `proposal_model/tests/test_actions.py`: Added mathematical equivalence test verifying `evaluate_sequences_batched` matches sequential `evaluate_sequence` on `log_prob`, `value`, and all parameter gradients across mixed building topologies.
+
+---
+
+## 2026-12-09 (Part 8) — Optional `PID+` Behavior Cloning Warm-Start (`BCConfig`) & `--init-checkpoint`
+
+### Summary
+Added optional Behavior Cloning (BC) pre-training from the competition's strongest rule-based baseline (`PIDWaterResetPolicy` / `PID+`), controlled by `BCConfig` in `proposal_model/config.py` (`enable_bc_pretrain: bool = False` by default), plus `--init-checkpoint` support in `train.py` / `HVACGraceTrainer` and logged remaining guidance ideas in `proposal_model/TODO.md` as "To Be Revised".
+
+### New Configuration Switches (`BCConfig` in `proposal_model/config.py`)
+| Option | Default | Effect |
+| --- | :---: | --- |
+| `enable_bc_pretrain` | `False` | Master switch: when `True`, runs supervised BC on `PID+` rollouts before PPO starts. |
+| `steps_per_scenario` | `288` | Expert `PID+` rollout steps collected per training scenario. |
+| `epochs` / `learning_rate` | `10` / `1e-3` | Supervised epochs and Adam LR over recurrent `seq_len` chunks. |
+| `continuous_loss_coef` / `discrete_loss_coef` / `value_loss_coef` | `1.0` / `1.0` / `0.25` | Loss weights for continuous `tanh(mu)` MSE (OFF-masked), discrete BCE, and critic discounted-return MSE. |
+| `post_bc_log_std` | `-1.0` | Resets policy head exploration `log_std` bias/param after BC so early PPO updates stay smooth. |
+| `save_bc_checkpoint` | `True` | Saves `<checkpoint_dir>/hvac_grace_bc.pt` (+ `_config.json` sidecar) before PPO starts. |
+
+### Files Added / Modified
+- `proposal_model/config.py`: Added `BCConfig` and attached `HVACGraceConfig.bc` (backwards-compatible with older checkpoints).
+- `proposal_model/competition/action_adapter.py`: Added `CompetitionActionAdapter.disassemble(...)` (exact inverse of `assemble`) to map `PID+` outputs into `EntityActions`.
+- `proposal_model/rl/bc.py`: Implemented `run_pid_plus_bc(...)` (collects `PIDWaterResetPolicy` trajectories, runs recurrent truncated-BPTT actor+critic supervised warm-start, resets `post_bc_log_std`, saves `hvac_grace_bc.pt`).
+- `proposal_model/rl/trainer.py` & `proposal_model/train.py`: Added `init_checkpoint` / `--init-checkpoint` support and automatic optional BC warm-start in `HVACGraceTrainer.train()` when `config.bc.enable_bc_pretrain=True`.
+- `proposal_model/TODO.md`: Added Section G documenting remaining guidance recommendations (Residual RL, next-step temp auxiliary loss, physics-derived features, config ablations, T2-1 reference) as "To Be Revised".
+- `proposal_model/tests/test_actions.py`: Added unit test verifying `disassemble` round-trip and end-to-end `run_pid_plus_bc` execution & checkpoint saving.
+
+---
+
+## 2026-12-09 (Part 7) — Tier 1 Physics Interlocks (`RulesConfig`) & Central Rules Registry
+
+### Summary
+Added three zero-downside Tier 1 physics interlocks (T1-1 VAV anti-fighting, T1-2 HWS shutoff with zero reheat demand, T1-3 Eco-mode AHU idle shutoff respecting `comfort_mode_soon` pre-conditioning) configurable via `RulesConfig` in `proposal_model/config.py` and documented centrally in `proposal_model/RULES.md`.
+
+### New Configuration Switches (`RulesConfig` in `proposal_model/config.py`)
+| Option | Default | Effect |
+| --- | :---: | --- |
+| `enable_tier1_interlocks` | `True` | Master switch for all Tier 1 physics interlocks. |
+| `vav_no_reheat_when_warm` / `reheat_warm_margin_k` | `True` / `0.5` | **T1-1:** Clamps VAV reheat valve to `-1.0` when `zone_temp > heat_sp + 0.5 K`. |
+| `hws_off_when_no_reheat_demand` / `reheat_closed_threshold` | `True` / `-0.95` | **T1-2:** Forces `hws_discrete = 0` when all VAV reheat valves are `<= -0.95` and all zones are `>= heat_sp`. |
+| `ahu_off_in_eco_when_in_band` | `True` | **T1-3:** Forces `ahu_discrete[k] = 0` when `comfort_mode_now == 0`, `comfort_mode_soon == 0`, and all served zones are inside `[heat_sp, cool_sp]`. |
+
+### Files Added / Modified
+- `proposal_model/RULES.md`: Central registry of all active hardcoded rules, trigger conditions, overrides, physics rationale, and non-hardcoded learned behaviors.
+- `proposal_model/config.py`: Added `RulesConfig` and attached `HVACGraceConfig.rules` (backwards-compatible with older checkpoints).
+- `proposal_model/graph/builder.py`: Cached `last_parsed_obs` inside `build()` and `build_node_features_numpy()` with zero extra parsing overhead.
+- `proposal_model/competition/action_adapter.py`: Implemented `_apply_tier1_interlocks(...)` inside `CompetitionActionAdapter.assemble(..., parsed_obs=...)`.
+- `proposal_model/policy.py` & `proposal_model/rl/trainer.py`: Wired `config.rules` and `last_parsed_obs` into `CompetitionActionAdapter` across inference, in-process rollouts, and multiprocessing rollout workers.
+- `proposal_model/tests/test_actions.py`: Added unit tests verifying T1-1, T1-2, T1-3, pre-conditioning preservation (`comfort_mode_soon == 1`), and master toggle off.
+
+---
+
 ## 2026-12-09 (Part 6) — Mean `log_ratio` Normalization & Optional Hidden-State Burn-In
 
 ### Summary

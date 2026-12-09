@@ -13,7 +13,10 @@ from typing import Any
 import numpy as np
 import torch
 
-from proposal_model.competition.observation_adapter import CompetitionObservationAdapter
+from proposal_model.competition.observation_adapter import (
+    CompetitionObservationAdapter,
+    ParsedObservation,
+)
 from proposal_model.config import GraphConfig
 from proposal_model.graph.features import NodeFeatureExtractor
 from proposal_model.graph.schema import (
@@ -58,6 +61,19 @@ class BuildingGraphBuilder:
             self.topology.edge_attr_tensors(device=self.device)
         )
         self._num_nodes: dict[str, int] = dict(self.topology.num_nodes_by_type)
+        self._last_parsed_obs: ParsedObservation | None = None
+
+    @property
+    def last_parsed_obs(self) -> ParsedObservation | None:
+        return self._last_parsed_obs
+
+    @property
+    def static_edge_index(self) -> dict[EdgeType, torch.Tensor]:
+        return self._cached_edge_index
+
+    @property
+    def static_edge_attr(self) -> dict[EdgeType, torch.Tensor]:
+        return self._cached_edge_attr
 
     def to(self, device: torch.device | str) -> "BuildingGraphBuilder":
         self.device = torch.device(device)
@@ -68,6 +84,7 @@ class BuildingGraphBuilder:
     def build_node_features_numpy(self, obs: np.ndarray) -> dict[str, np.ndarray]:
         """Extract only per-node-type NumPy feature arrays (useful for compact replay storage)."""
         parsed = self.obs_adapter.parse(obs)
+        self._last_parsed_obs = parsed
         return self.feature_extractor.extract_numpy(parsed)
 
     def build_from_node_features(
@@ -105,6 +122,7 @@ class BuildingGraphBuilder:
     def build(self, obs: np.ndarray) -> HeteroGraphData:
         """Transform one raw flat simulator observation into `HeteroGraphData`."""
         parsed = self.obs_adapter.parse(obs)
+        self._last_parsed_obs = parsed
         node_feats = self.feature_extractor.extract_tensors(parsed, device=self.device)
         return HeteroGraphData(
             node_features=node_feats,

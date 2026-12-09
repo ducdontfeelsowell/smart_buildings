@@ -311,6 +311,292 @@ class TestActionsAndDistributions(unittest.TestCase):
             self.assertTrue(np.isfinite(metrics["policy_loss"]))
             self.assertTrue(np.isfinite(metrics["approx_kl"]))
 
+    def test_tier1_physics_interlocks(self) -> None:
+        from proposal_model.competition.observation_adapter import ParsedObservation
+        from proposal_model.config import RulesConfig
+
+        _, meta, spec = self.scenarios[0]
+        topo = extract_static_topology(meta, GraphConfig())
+        K = topo.num_ahus
+        V = topo.num_zones
+
+        def _make_parsed(
+            temps: np.ndarray,
+            heat_sp: np.ndarray,
+            cool_sp: np.ndarray,
+            comfort_now: float,
+            comfort_soon: float,
+        ) -> ParsedObservation:
+            z0 = np.zeros(V, dtype=np.float32)
+            a0 = np.zeros(K, dtype=np.float32)
+            return ParsedObservation(
+                zone_temp_norm=z0,
+                zone_temp_kelvin=temps.astype(np.float32),
+                zone_heat_sp_kelvin=heat_sp.astype(np.float32),
+                zone_cool_sp_kelvin=cool_sp.astype(np.float32),
+                zone_damper_norm=z0,
+                zone_reheat_norm=z0,
+                zone_airflow_sp=z0,
+                ahu_sat_sensor=a0,
+                ahu_sat_setpoint=a0,
+                ahu_pressure_sensor=a0,
+                ahu_pressure_setpoint=a0,
+                ahu_airflow_sensor=a0,
+                ahu_airflow_setpoint=a0,
+                ahu_oa_airflow_sensor=a0,
+                ahu_oat_sensor=a0,
+                ahu_recirc_cmd=a0,
+                ahu_cooling_req=a0,
+                ahu_run_cmd=a0,
+                ahu_supply_fan_cmd=a0,
+                ahu_exhaust_fan_cmd=a0,
+                ahu_supply_fan_speed=a0,
+                ahu_discharge_fan_speed=a0,
+                hws_swt_sensor=330.0,
+                hws_swt_setpoint=330.0,
+                hws_dp_sensor=1000.0,
+                hws_dp_setpoint_norm=0.0,
+                hws_heating_req=0.0,
+                hws_run_status_norm=0.0,
+                hws_run_cmd_norm=0.0,
+                outside_air_temp_kelvin=290.0,
+                hod_cos=1.0,
+                hod_sin=0.0,
+                dow_cos=1.0,
+                dow_sin=0.0,
+                comfort_mode_now=comfort_now,
+                comfort_mode_soon=comfort_soon,
+                num_occupants_norm=0.0,
+            )
+
+        adapter = CompetitionActionAdapter(meta, spec, topo, rules_config=RulesConfig())
+        entity = EntityActions(
+            zone_continuous=np.full((V, 2), 0.8, dtype=np.float32),  # reheat open (+0.8)
+            ahu_continuous=np.zeros((K, 3), dtype=np.float32),
+            ahu_discrete=np.ones(K, dtype=np.int32),  # all AHUs ON
+            hws_continuous=np.zeros(2, dtype=np.float32),
+            hws_discrete=np.array([1], dtype=np.int32),  # HWS ON
+        )
+
+        # Case 1: Eco mode (now=0, soon=0), all zones warm & in band [290, 298] ->
+        # T1-1 closes all reheat (-1.0), T1-2 turns HWS OFF (0), T1-3 turns all AHUs OFF (0).
+        parsed_eco = _make_parsed(
+            temps=np.full(V, 294.0),
+            heat_sp=np.full(V, 290.0),
+            cool_sp=np.full(V, 298.0),
+            comfort_now=0.0,
+            comfort_soon=0.0,
+        )
+        act_eco = adapter.assemble(entity, parsed_obs=parsed_eco)
+        for z_idx, vav_id in enumerate(topo.vav_ids):
+            r_idx = meta["zone_action_indices"][vav_id][REHEAT_FIELD]
+            self.assertAlmostEqual(float(act_eco["continuous_action"][r_idx]), -1.0, places=5)
+        self.assertTrue(np.all(act_eco["discrete_action"] == 0))
+
+        # Case 2: Pre-conditioning (now=0, soon=1) -> T1-3 does NOT force AHUs OFF.
+        parsed_pre = _make_parsed(
+            temps=np.full(V, 294.0),
+            heat_sp=np.full(V, 290.0),
+            cool_sp=np.full(V, 298.0),
+            comfort_now=0.0,
+            comfort_soon=1.0,
+        )
+        act_pre = adapter.assemble(entity, parsed_obs=parsed_pre)
+        self.assertTrue(np.all(act_pre["discrete_action"][:K] == 1))
+        self.assertEqual(int(act_pre["discrete_action"][-1]), 0)  # HWS still OFF via T1-1 + T1-2
+
+        # Case 3: Master switch disabled -> raw actions pass through unchanged.
+        adapter_off = CompetitionActionAdapter(
+            meta, spec, topo, rules_config=RulesConfig(enable_tier1_interlocks=False)
+        )
+        act_off = adapter_off.assemble(entity, parsed_obs=parsed_eco)
+        self.assertTrue(np.all(act_off["discrete_action"] == 1))
+
+    def test_disassemble_roundtrip_and_pid_plus_bc_pretrain(self) -> None:
+        import tempfile
+        from proposal_model.config import BCConfig, HVACGraceConfig, ModelConfig, PPOConfig
+        from proposal_model.models.hvac_grace import HVACGraceModel
+        from proposal_model.rl.bc import run_pid_plus_bc
+
+        # 1. Verify exact assemble <-> disassemble roundtrip on real building metadata
+        _, meta, spec = self.scenarios[0]
+        topo = extract_static_topology(meta, GraphConfig())
+        adapter = CompetitionActionAdapter(meta, spec, topo)
+        rng = np.random.default_rng(123)
+        orig = EntityActions(
+            zone_continuous=rng.uniform(-0.9, 0.9, size=(topo.num_zones, 2)).astype(np.float32),
+            ahu_continuous=rng.uniform(-0.9, 0.9, size=(topo.num_ahus, 3)).astype(np.float32),
+            ahu_discrete=rng.integers(0, 2, size=(topo.num_ahus,), dtype=np.int32),
+            hws_continuous=rng.uniform(-0.9, 0.9, size=(2,)).astype(np.float32),
+            hws_discrete=np.array([1], dtype=np.int32),
+        )
+        flat = adapter.assemble(orig)
+        recovered = adapter.disassemble(flat)
+        np.testing.assert_allclose(recovered.zone_continuous, orig.zone_continuous, atol=1e-5)
+        np.testing.assert_allclose(recovered.ahu_continuous, orig.ahu_continuous, atol=1e-5)
+        np.testing.assert_array_equal(recovered.ahu_discrete, orig.ahu_discrete)
+        np.testing.assert_allclose(recovered.hws_continuous, orig.hws_continuous, atol=1e-5)
+        np.testing.assert_array_equal(recovered.hws_discrete, orig.hws_discrete)
+
+        # 2. Verify end-to-end PID+ Behavior Cloning warm-start + checkpoint save + post_bc_log_std
+        cfg = HVACGraceConfig(
+            graph=GraphConfig(),
+            model=ModelConfig(
+                hidden_dim=16,
+                encoder_hidden_dim=16,
+                msg_hidden_dim=16,
+                update_hidden_dim=16,
+                critic_hidden_dim=16,
+            ),
+            ppo=PPOConfig(seq_len=4, chunks_per_minibatch=2, device="cpu"),
+            bc=BCConfig(
+                enable_bc_pretrain=True,
+                steps_per_scenario=8,
+                epochs=2,
+                learning_rate=1e-3,
+                post_bc_log_std=-1.0,
+                save_bc_checkpoint=True,
+            ),
+        )
+        model = HVACGraceModel.from_config(cfg)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary = run_pid_plus_bc(
+                model=model,
+                scenario_dirs=[SCENARIO_B1],
+                config=cfg,
+                device="cpu",
+                checkpoint_dir=Path(tmpdir),
+                verbose=False,
+            )
+            self.assertEqual(summary["epochs"], 2)
+            self.assertTrue(np.isfinite(summary["history"][-1]["total_loss"]))
+            self.assertTrue((Path(tmpdir) / "hvac_grace_bc.pt").exists())
+            self.assertTrue((Path(tmpdir) / "hvac_grace_bc_config.json").exists())
+            assert model.zone_policy_head.log_std_head is not None
+            self.assertTrue(
+                torch.allclose(
+                    model.zone_policy_head.log_std_head.bias,
+                    torch.full_like(model.zone_policy_head.log_std_head.bias, -1.0),
+                )
+            )
+
+    def test_disjoint_batched_evaluate_matches_sequential_exact(self) -> None:
+        from proposal_model.config import GraphConfig, ModelConfig
+        from proposal_model.graph.builder import BuildingGraphBuilder
+        from proposal_model.models.hvac_grace import HVACGraceModel
+
+        # Mix two DIFFERENT buildings (building_train_1 and building_train_8) in one disjoint batch
+        gcfg = GraphConfig()
+        mcfg = ModelConfig(
+            hidden_dim=16,
+            encoder_hidden_dim=16,
+            msg_hidden_dim=16,
+            update_hidden_dim=16,
+            critic_hidden_dim=16,
+        )
+        model = HVACGraceModel(gcfg, mcfg)
+        model.eval()
+
+        builders = [BuildingGraphBuilder(meta, gcfg) for _, meta, _ in self.scenarios]
+        T = 5
+        T_bi = 2
+        chunk_graphs = []
+        chunk_bi_graphs = []
+        chunk_nf_t = []
+        chunk_bi_nf_t = []
+        chunk_actions = []
+        chunk_dones = [[False, True, False, False, False], [False, False, False, True, False]]
+        chunk_bi_dones = [[False, False], [True, False]]
+        chunk_h0 = []
+
+        torch.manual_seed(123)
+        for b_idx, builder in enumerate(builders):
+            obs = np.random.default_rng(b_idx).normal(
+                0.0, 0.5, size=(builder.obs_adapter.expected_obs_dim,)
+            ).astype(np.float32)
+            h0 = {
+                nt: torch.randn_like(h)
+                for nt, h in model.init_hidden(builder.topology.num_nodes_by_type).items()
+            }
+            chunk_h0.append(h0)
+            bi_g, bi_nf = [], []
+            for _ in range(T_bi):
+                g = builder.build(obs)
+                bi_g.append(g)
+                bi_nf.append(g.node_features)
+            chunk_bi_graphs.append(bi_g)
+            chunk_bi_nf_t.append(bi_nf)
+
+            gs, nfs, acts = [], [], []
+            h_cur = h0
+            with torch.no_grad():
+                for _ in range(T):
+                    g = builder.build(obs)
+                    s, _, _, _, h_cur = model.act(g, h_cur, deterministic=False, topology=builder.topology)
+                    gs.append(g)
+                    nfs.append(g.node_features)
+                    acts.append(s)
+            chunk_graphs.append(gs)
+            chunk_nf_t.append(nfs)
+            chunk_actions.append(acts)
+
+        # Sequential reference (fixed seed for MC entropy)
+        model.train()
+        model.zero_grad()
+        seq_lps, seq_vals = [], []
+        for b_idx, builder in enumerate(builders):
+            lp, _, val = model.evaluate_sequence(
+                graphs=chunk_graphs[b_idx],
+                actions=chunk_actions[b_idx],
+                dones=chunk_dones[b_idx],
+                initial_hidden=chunk_h0[b_idx],
+                topology=builder.topology,
+                burn_in_graphs=chunk_bi_graphs[b_idx],
+                burn_in_dones=chunk_bi_dones[b_idx],
+            )
+            seq_lps.append(lp)
+            seq_vals.append(val)
+        seq_lp_t = torch.stack(seq_lps, dim=0)
+        seq_val_t = torch.stack(seq_vals, dim=0)
+        (seq_lp_t.sum() + seq_val_t.sum()).backward()
+        seq_grads = {
+            k: p.grad.detach().clone()
+            for k, p in model.named_parameters()
+            if p.grad is not None
+        }
+
+        # Disjoint-batched evaluation
+        model.zero_grad()
+        bat_lp_t, _, bat_val_t = model.evaluate_sequences_batched(
+            chunk_node_features=chunk_nf_t,
+            chunk_edge_indices=[b.static_edge_index for b in builders],
+            chunk_edge_attrs=[b.static_edge_attr for b in builders],
+            chunk_num_nodes=[b.topology.num_nodes_by_type for b in builders],
+            chunk_actions=chunk_actions,
+            chunk_dones=chunk_dones,
+            chunk_initial_hiddens=chunk_h0,
+            chunk_topologies=[b.topology for b in builders],
+            chunk_burn_in_node_features=chunk_bi_nf_t,
+            chunk_burn_in_dones=chunk_bi_dones,
+        )
+        (bat_lp_t.sum() + bat_val_t.sum()).backward()
+
+        self.assertTrue(
+            torch.allclose(seq_lp_t, bat_lp_t, atol=1e-4, rtol=1e-4),
+            f"log_prob mismatch max={(seq_lp_t - bat_lp_t).abs().max().item()}",
+        )
+        self.assertTrue(
+            torch.allclose(seq_val_t, bat_val_t, atol=1e-4, rtol=1e-4),
+            f"value mismatch max={(seq_val_t - bat_val_t).abs().max().item()}",
+        )
+        for name, p in model.named_parameters():
+            if name in seq_grads:
+                assert p.grad is not None
+                self.assertTrue(
+                    torch.allclose(seq_grads[name], p.grad, atol=1e-4, rtol=1e-4),
+                    f"grad mismatch on {name}: max={(seq_grads[name] - p.grad).abs().max().item()}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

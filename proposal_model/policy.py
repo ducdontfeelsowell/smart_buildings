@@ -103,6 +103,7 @@ class HVACGracePolicy:
             building_meta_data=building_meta_data,
             action_spec=action_spec,
             topology=self.graph_builder.topology,
+            rules_config=self.config.rules,
         )
 
         # 3. Initialize episode-level Graph RNN hidden states.
@@ -202,4 +203,6 @@ class HVACGracePolicy:
             )
             self._hidden = next_hidden
             self.step_count += 1
-            return self.action_adapter.assemble(entity_actions)
+            return self.action_adapter.assemble(
+                entity_actions, parsed_obs=self.graph_builder.last_parsed_obs
+            )

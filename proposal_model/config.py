@@ -55,7 +55,7 @@ class GraphConfig:
     # (paper default) to attributed edges, and toggle each of the 3 geometric
     # attributes independently:
     use_weighted_thermal_edges: bool = False
-    include_shared_wall_length: bool = True    # on thermal_adj (zone <-> zone)
+    include_shared_wall_length: bool = False    # on thermal_adj (zone <-> zone)
     include_doorway_opening: bool = True       # on thermal_adj (zone <-> zone)
     include_exterior_wall_length: bool = True  # on env_influence (outdoor -> zone)
 
@@ -101,7 +101,7 @@ class ModelConfig:
     update_hidden_dim: int = 64
     update_num_layers: int = 2
     message_mode: str = "source_only"  # Options: "source_only" (paper f_msg(h_u)), "pairwise" ([h_u, h_v, h_u - h_v])
-    aggregation: str = "mean"  # Options: "mean", "sum", "max", "gat"
+    aggregation: str = "gat"  # Options: "mean", "sum", "max", "gat"
     gat_heads: int = 4  # Used when aggregation == "gat" (must divide hidden_dim)
     use_layer_norm: bool = True
     use_residual_mp: bool = True
@@ -168,7 +168,7 @@ class PPOConfig:
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
-    clip_vloss: bool = True
+    clip_vloss: bool = False
     ent_coef: float = 0.01
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
@@ -188,20 +188,88 @@ class PPOConfig:
     # - "sqrt": log_ratio / sqrt(active_dims)
     # - "none": raw joint sum (standard PPO)
     log_ratio_norm: str = "mean"
-    update_epochs: int = 4
-    chunks_per_minibatch: int = 4
+    update_epochs: int = 3
+    chunks_per_minibatch: int = 8
     normalize_advantages: bool = True
     anneal_lr: bool = True
 
     # Multi-building / multi-scenario training settings.
-    max_episode_steps: int = 288  # Configurable; full evaluation episode is 8640 steps
+    max_episode_steps: int = 2016  # 1 full week (weekday + weekend); full eval episode is 8640 steps
     eval_steps: int = 288
+    # Performance acceleration (mathematically equivalent to sequential execution):
+    # - `use_disjoint_batching`: merges minibatch chunks (even across different buildings)
+    #   into a single block-diagonal disjoint graph per timestep during PPO updates.
+    # - `num_rollout_workers`: persistent multiprocessing CPU workers for parallel
+    #   simulator rollouts across scenarios (<= 1 disables multiprocessing).
+    use_disjoint_batching: bool = True
+    num_rollout_workers: int = 4
     seed: int = 42
-    device: str = "auto"  # "auto", "cpu", "cuda"
+    device: str = "cpu"  # "auto" (cuda if available), "cpu", "cuda"
 
     # Reward scaling (keeps authoritative simulator reward; optional constant scaling
     # for numerical stability only, default 1.0 = exact raw simulator reward).
     reward_scale: float = 1.0
+
+
+@dataclass
+class RulesConfig:
+    """Configuration for hardcoded Tier 1 physics interlocks (see proposal_model/RULES.md).
+
+    All rules are zero-downside physics interlocks applied in `CompetitionActionAdapter.assemble`
+    during both training rollouts and evaluation inference. They do not change model weights,
+    so any rule can be toggled on/off on an existing checkpoint without retraining.
+    """
+
+    # Master switch for all Tier 1 physics interlocks.
+    enable_tier1_interlocks: bool = True
+
+    # Rule T1-1: Close VAV reheat valve (-1.0) when zone air temperature exceeds
+    # `zone_heat_sp_kelvin + reheat_warm_margin_k` (prevents simultaneous heating & cooling).
+    vav_no_reheat_when_warm: bool = True
+    reheat_warm_margin_k: float = 0.5
+
+    # Rule T1-2: Force HWS (boiler/pump) OFF (0) when no VAV reheat valve is open
+    # (`max(reheat_cmd) <= reheat_closed_threshold`) and every zone is >= `heat_sp`.
+    hws_off_when_no_reheat_demand: bool = True
+    reheat_closed_threshold: float = -0.95
+
+    # Rule T1-3: Force AHU k OFF (0) in Eco mode (`comfort_mode_now == 0` and
+    # `comfort_mode_soon == 0`) whenever all zones served by AHU k are inside their
+    # sensor deadband `[heat_sp, cool_sp]`. Leaves `comfort_mode_soon == 1` unmasked
+    # so HVAC-GRACE retains full control over pre-conditioning timing.
+    ahu_off_in_eco_when_in_band: bool = True
+
+
+@dataclass
+class BCConfig:
+    """Optional Behavior Cloning (BC) warm-start from `PIDWaterResetPolicy` (`PID+`).
+
+    When `enable_bc_pretrain=True`, `HVACGraceTrainer.train()` runs supervised
+    pre-training on `PID+` rollouts across the selected training scenarios and
+    saves `hvac_grace_bc.pt` before launching Recurrent PPO fine-tuning.
+    """
+
+    # Master switch (default False = pure PPO from scratch).
+    enable_bc_pretrain: bool = False
+    # Number of simulation steps rolled out peMr scenario with PID+ to collect BC data.
+    steps_per_scenario: int = 288
+    # Supervised pre-training epochs over `seq_len` chunks.
+    epochs: int = 10
+    # Supervised Adam learning rate for BC pre-training.
+    learning_rate: float = 1e-3
+    # Loss weights: continuous MSE (on tanh(mu)), discrete BCE, and critic return MSE.
+    continuous_loss_coef: float = 1.0
+    discrete_loss_coef: float = 1.0
+    value_loss_coef: float = 0.25
+    # Chunk length and minibatch size for recurrent BC (None = inherit from PPOConfig).
+    seq_len: int | None = None
+    chunks_per_minibatch: int | None = None
+    max_grad_norm: float = 1.0
+    # Optional exploration log_std reset after BC completes (tighter than scratch -0.5
+    # prevents noisy early PPO exploration from shaking the warm-started policy).
+    post_bc_log_std: float | None = -1.0
+    # Save warm-started checkpoint to `<checkpoint_dir>/hvac_grace_bc.pt` before PPO.
+    save_bc_checkpoint: bool = True
 
 
 @dataclass
@@ -211,6 +279,8 @@ class HVACGraceConfig:
     graph: GraphConfig = field(default_factory=GraphConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
+    rules: RulesConfig = field(default_factory=RulesConfig)
+    bc: BCConfig = field(default_factory=BCConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -221,4 +291,6 @@ class HVACGraceConfig:
             graph=GraphConfig(**data.get("graph", {})),
             model=ModelConfig(**data.get("model", {})),
             ppo=PPOConfig(**data.get("ppo", {})),
+            rules=RulesConfig(**data.get("rules", {})),
+            bc=BCConfig(**data.get("bc", {})),
         )

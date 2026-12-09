@@ -135,3 +135,52 @@ class GraphCritic(nn.Module):
         ]
         graph_emb = torch.cat(pooled, dim=-1)
         return self.mlp(graph_emb).squeeze(-1)
+
+    def forward_batched(
+        self,
+        hidden_dict: Mapping[str, torch.Tensor],
+        node_counts_per_graph: Sequence[Mapping[str, int]],
+    ) -> torch.Tensor:
+        """Compute `[B]` per-graph scalar values from a disjoint-union batch of `B` graphs.
+
+        Mathematically equivalent to calling `forward()` on each individual graph.
+        """
+        B = len(node_counts_per_graph)
+        ref_tensor = next(iter(hidden_dict.values()))
+        if B == 0:
+            return ref_tensor.new_zeros((0,))
+
+        if self.critic_mode == "additive":
+            assert self.node_value_heads is not None
+            per_graph_vals = [ref_tensor.new_zeros(()) for _ in range(B)]
+            for nt in self.node_types:
+                h = hidden_dict.get(nt)
+                if h is None or h.shape[0] == 0:
+                    continue
+                # One batched MLP forward pass across all B graphs for node type `nt`.
+                all_node_vals = self.node_value_heads[nt](h).squeeze(-1)  # [N_total]
+                offset = 0
+                for b in range(B):
+                    n_b = int(node_counts_per_graph[b].get(nt, 0))
+                    if n_b > 0:
+                        per_graph_vals[b] = per_graph_vals[b] + all_node_vals[offset : offset + n_b].mean()
+                        offset += n_b
+            return torch.stack(per_graph_vals, dim=0)
+
+        # Monolithic mode: pool per-graph slices and run one batched MLP forward pass.
+        assert self.mlp is not None
+        offsets = {nt: 0 for nt in self.node_types}
+        graph_embs: list[torch.Tensor] = []
+        for b in range(B):
+            pooled_b: list[torch.Tensor] = []
+            for nt in self.node_types:
+                n_b = int(node_counts_per_graph[b].get(nt, 0))
+                h = hidden_dict.get(nt)
+                if h is None or n_b == 0:
+                    pooled_b.append(self._pool_type(nt, None, ref_tensor))
+                else:
+                    off = offsets[nt]
+                    pooled_b.append(self._pool_type(nt, h[off : off + n_b], ref_tensor))
+                    offsets[nt] = off + n_b
+            graph_embs.append(torch.cat(pooled_b, dim=-1))
+        return self.mlp(torch.stack(graph_embs, dim=0)).squeeze(-1)

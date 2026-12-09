@@ -121,6 +121,67 @@ class RecurrentPPOUpdater:
             "clip_fraction": float(np.mean(clip_fracs)) if clip_fracs else 0.0,
         }
 
+    def _compute_chunk_ppo_terms(
+        self,
+        chunk: SequenceChunk,
+        new_logp: torch.Tensor,
+        ent: torch.Tensor,
+        new_val: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float, int]:
+        old_logp = torch.as_tensor(
+            chunk.old_log_probs, dtype=torch.float32, device=self.device
+        )
+        old_val = torch.as_tensor(
+            chunk.old_values, dtype=torch.float32, device=self.device
+        )
+        adv = torch.as_tensor(
+            chunk.advantages, dtype=torch.float32, device=self.device
+        )
+        ret = torch.as_tensor(
+            chunk.returns, dtype=torch.float32, device=self.device
+        )
+
+        raw_log_ratio = new_logp - old_logp
+        norm_mode = self.cfg.log_ratio_norm
+        if norm_mode == "none":
+            log_ratio = raw_log_ratio.clamp(-20.0, 20.0)
+        elif norm_mode in ("mean", "sqrt"):
+            mask_off = self.model.model_config.mask_off_continuous_actions
+            active_dims = torch.as_tensor(
+                [a.active_action_dims(mask_off_continuous=mask_off) for a in chunk.actions],
+                dtype=torch.float32,
+                device=self.device,
+            ).clamp(min=1.0)
+            scale = active_dims if norm_mode == "mean" else torch.sqrt(active_dims)
+            log_ratio = (raw_log_ratio / scale).clamp(-20.0, 20.0)
+        else:
+            raise ValueError(
+                f"Unsupported log_ratio_norm={norm_mode!r}. Expected 'mean', 'sqrt', or 'none'."
+            )
+        ratio = torch.exp(log_ratio)
+
+        pg_loss1 = -adv * ratio
+        pg_loss2 = -adv * torch.clamp(
+            ratio, 1.0 - self.cfg.clip_coef, 1.0 + self.cfg.clip_coef
+        )
+        pg_loss = torch.max(pg_loss1, pg_loss2).sum()
+
+        if self.cfg.clip_vloss:
+            v_loss_unclipped = (new_val - ret) ** 2
+            v_clipped = old_val + torch.clamp(
+                new_val - old_val, -self.cfg.clip_coef, self.cfg.clip_coef
+            )
+            v_loss_clipped = (v_clipped - ret) ** 2
+            v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).sum()
+        else:
+            v_loss = 0.5 * ((new_val - ret) ** 2).sum()
+
+        with torch.no_grad():
+            kl = ((ratio - 1.0) - log_ratio).sum().item()
+            clip = ((ratio - 1.0).abs() > self.cfg.clip_coef).float().sum().item()
+
+        return pg_loss, v_loss, ent.sum(), kl, clip, len(chunk.node_features)
+
     def _update_minibatch(self, batch: list[SequenceChunk]) -> dict[str, float]:
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -131,91 +192,145 @@ class RecurrentPPOUpdater:
         total_clip = 0.0
         total_steps = 0
 
-        for chunk in batch:
-            chunk_len = len(chunk.node_features)
-            graphs = [
-                chunk.graph_builder.build_from_node_features(nf, device=self.device)
-                for nf in chunk.node_features
-            ]
-            burn_in_graphs = (
-                [
+        if self.cfg.use_disjoint_batching and len(batch) > 1:
+            # Group chunks by (chunk_len, burn_in_len) so equal-length chunks run as one disjoint union graph.
+            groups: dict[tuple[int, int], list[SequenceChunk]] = {}
+            for chunk in batch:
+                key = (len(chunk.node_features), len(chunk.burn_in_node_features))
+                groups.setdefault(key, []).append(chunk)
+
+            for (_, bi_len), grp in groups.items():
+                if len(grp) == 1:
+                    chunk = grp[0]
+                    graphs = [
+                        chunk.graph_builder.build_from_node_features(nf, device=self.device)
+                        for nf in chunk.node_features
+                    ]
+                    burn_in_graphs = (
+                        [
+                            chunk.graph_builder.build_from_node_features(nf, device=self.device)
+                            for nf in chunk.burn_in_node_features
+                        ]
+                        if chunk.burn_in_node_features
+                        else None
+                    )
+                    actions = [a.to(self.device) for a in chunk.actions]
+                    init_h = move_hidden(chunk.initial_hidden, self.device)
+                    new_logp, ent, new_val = self.model.evaluate_sequence(
+                        graphs=graphs,
+                        actions=actions,
+                        dones=chunk.dones,
+                        initial_hidden=init_h,
+                        topology=chunk.graph_builder.topology,
+                        burn_in_graphs=burn_in_graphs,
+                        burn_in_dones=chunk.burn_in_dones if burn_in_graphs else None,
+                    )
+                    pg, vl, es, kl, cl, n_st = self._compute_chunk_ppo_terms(
+                        chunk, new_logp, ent, new_val
+                    )
+                    total_pg_loss = total_pg_loss + pg
+                    total_v_loss = total_v_loss + vl
+                    total_ent = total_ent + es
+                    total_kl += kl
+                    total_clip += cl
+                    total_steps += n_st
+                else:
+                    # Convert numpy node features to device tensors once; reuse static edge_index/edge_attr!
+                    chunk_nf_t = [
+                        [
+                            {
+                                nt: torch.as_tensor(arr, dtype=torch.float32, device=self.device)
+                                for nt, arr in nf.items()
+                            }
+                            for nf in c.node_features
+                        ]
+                        for c in grp
+                    ]
+                    chunk_bi_nf_t = (
+                        [
+                            [
+                                {
+                                    nt: torch.as_tensor(arr, dtype=torch.float32, device=self.device)
+                                    for nt, arr in nf.items()
+                                }
+                                for nf in c.burn_in_node_features
+                            ]
+                            for c in grp
+                        ]
+                        if bi_len > 0
+                        else None
+                    )
+                    chunk_ei = [
+                        {et: ei.to(self.device) for et, ei in c.graph_builder.static_edge_index.items()}
+                        for c in grp
+                    ]
+                    chunk_ea = [
+                        {et: ea.to(self.device) for et, ea in c.graph_builder.static_edge_attr.items()}
+                        for c in grp
+                    ]
+                    chunk_nn = [c.graph_builder.topology.num_nodes_by_type for c in grp]
+                    chunk_acts = [[a.to(self.device) for a in c.actions] for c in grp]
+                    chunk_dones = [c.dones for c in grp]
+                    chunk_h0 = [move_hidden(c.initial_hidden, self.device) for c in grp]
+                    chunk_topos = [c.graph_builder.topology for c in grp]
+
+                    batched_lp, batched_ent, batched_val = self.model.evaluate_sequences_batched(
+                        chunk_node_features=chunk_nf_t,
+                        chunk_edge_indices=chunk_ei,
+                        chunk_edge_attrs=chunk_ea,
+                        chunk_num_nodes=chunk_nn,
+                        chunk_actions=chunk_acts,
+                        chunk_dones=chunk_dones,
+                        chunk_initial_hiddens=chunk_h0,
+                        chunk_topologies=chunk_topos,
+                        chunk_burn_in_node_features=chunk_bi_nf_t,
+                        chunk_burn_in_dones=[c.burn_in_dones for c in grp] if bi_len > 0 else None,
+                    )
+                    for b_idx, chunk in enumerate(grp):
+                        pg, vl, es, kl, cl, n_st = self._compute_chunk_ppo_terms(
+                            chunk, batched_lp[b_idx], batched_ent[b_idx], batched_val[b_idx]
+                        )
+                        total_pg_loss = total_pg_loss + pg
+                        total_v_loss = total_v_loss + vl
+                        total_ent = total_ent + es
+                        total_kl += kl
+                        total_clip += cl
+                        total_steps += n_st
+        else:
+            for chunk in batch:
+                graphs = [
                     chunk.graph_builder.build_from_node_features(nf, device=self.device)
-                    for nf in chunk.burn_in_node_features
+                    for nf in chunk.node_features
                 ]
-                if chunk.burn_in_node_features
-                else None
-            )
-            actions = [a.to(self.device) for a in chunk.actions]
-            init_h = move_hidden(chunk.initial_hidden, self.device)
-
-            new_logp, ent, new_val = self.model.evaluate_sequence(
-                graphs=graphs,
-                actions=actions,
-                dones=chunk.dones,
-                initial_hidden=init_h,
-                topology=chunk.graph_builder.topology,
-                burn_in_graphs=burn_in_graphs,
-                burn_in_dones=chunk.burn_in_dones if burn_in_graphs else None,
-            )
-
-            old_logp = torch.as_tensor(
-                chunk.old_log_probs, dtype=torch.float32, device=self.device
-            )
-            old_val = torch.as_tensor(
-                chunk.old_values, dtype=torch.float32, device=self.device
-            )
-            adv = torch.as_tensor(
-                chunk.advantages, dtype=torch.float32, device=self.device
-            )
-            ret = torch.as_tensor(
-                chunk.returns, dtype=torch.float32, device=self.device
-            )
-
-            raw_log_ratio = new_logp - old_logp
-            norm_mode = self.cfg.log_ratio_norm
-            if norm_mode == "none":
-                log_ratio = raw_log_ratio.clamp(-20.0, 20.0)
-            elif norm_mode in ("mean", "sqrt"):
-                mask_off = self.model.model_config.mask_off_continuous_actions
-                active_dims = torch.as_tensor(
-                    [a.active_action_dims(mask_off_continuous=mask_off) for a in chunk.actions],
-                    dtype=torch.float32,
-                    device=self.device,
-                ).clamp(min=1.0)
-                scale = active_dims if norm_mode == "mean" else torch.sqrt(active_dims)
-                log_ratio = (raw_log_ratio / scale).clamp(-20.0, 20.0)
-            else:
-                raise ValueError(
-                    f"Unsupported log_ratio_norm={norm_mode!r}. Expected 'mean', 'sqrt', or 'none'."
+                burn_in_graphs = (
+                    [
+                        chunk.graph_builder.build_from_node_features(nf, device=self.device)
+                        for nf in chunk.burn_in_node_features
+                    ]
+                    if chunk.burn_in_node_features
+                    else None
                 )
-            ratio = torch.exp(log_ratio)
+                actions = [a.to(self.device) for a in chunk.actions]
+                init_h = move_hidden(chunk.initial_hidden, self.device)
 
-            pg_loss1 = -adv * ratio
-            pg_loss2 = -adv * torch.clamp(
-                ratio, 1.0 - self.cfg.clip_coef, 1.0 + self.cfg.clip_coef
-            )
-            pg_loss = torch.max(pg_loss1, pg_loss2).sum()
-
-            if self.cfg.clip_vloss:
-                v_loss_unclipped = (new_val - ret) ** 2
-                v_clipped = old_val + torch.clamp(
-                    new_val - old_val, -self.cfg.clip_coef, self.cfg.clip_coef
+                new_logp, ent, new_val = self.model.evaluate_sequence(
+                    graphs=graphs,
+                    actions=actions,
+                    dones=chunk.dones,
+                    initial_hidden=init_h,
+                    topology=chunk.graph_builder.topology,
+                    burn_in_graphs=burn_in_graphs,
+                    burn_in_dones=chunk.burn_in_dones if burn_in_graphs else None,
                 )
-                v_loss_clipped = (v_clipped - ret) ** 2
-                v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).sum()
-            else:
-                v_loss = 0.5 * ((new_val - ret) ** 2).sum()
-
-            total_pg_loss = total_pg_loss + pg_loss
-            total_v_loss = total_v_loss + v_loss
-            total_ent = total_ent + ent.sum()
-
-            with torch.no_grad():
-                kl = ((ratio - 1.0) - log_ratio).sum().item()
-                clip = ((ratio - 1.0).abs() > self.cfg.clip_coef).float().sum().item()
+                pg, vl, es, kl, cl, n_st = self._compute_chunk_ppo_terms(
+                    chunk, new_logp, ent, new_val
+                )
+                total_pg_loss = total_pg_loss + pg
+                total_v_loss = total_v_loss + vl
+                total_ent = total_ent + es
                 total_kl += kl
-                total_clip += clip
-            total_steps += chunk_len
+                total_clip += cl
+                total_steps += n_st
 
         denom = float(max(total_steps, 1))
         mean_pg = total_pg_loss / denom

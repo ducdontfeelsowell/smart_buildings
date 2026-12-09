@@ -81,3 +81,34 @@ Each item below corresponds to an explicit `# TODO(HUMAN-REVIEW):` annotation in
   2. **Episode length during training vs. evaluation:** Full competition episodes are 30 days (`8,640` steps). Current default `max_episode_steps = 288` (1 day) for faster initial iteration, which does not span multi-day weather fronts or weekend transitions. Decide training horizon curriculum (e.g., 288 -> 2016 -> 8640 steps).
   3. **Action-dimension scaling in PPO ratio across heterogeneous buildings:** Because total joint `log_prob` sums over `3K + 2 + 2V + (K + 1)` actions, a large building (`building_train_2`: 85 zones, 209 action dims) produces larger `|new_logp - old_logp|` and KL divergence than a smaller building (`building_train_8`: 30 zones, 75 action dims). Decide whether to keep exact joint log-prob (current default, mathematically standard PPO) or investigate per-action/per-node factored PPO updates / adaptive KL scaling.
   4. **Reward normalization / return scaling:** Currently uses raw authoritative simulator rewards (`reward_scale = 1.0`, no reward shaping). Decide whether running return normalization (PopArt / VecNormalize-style value targets) should be added for critic stability across extreme cold/hot climates (e.g., Fairbanks vs. Singapore).
+
+---
+
+## G. Future Guidance & Physics-Prior Enhancements — To Be Revised
+
+Additional high-leverage guidance techniques discussed for improving credit assignment, hidden-material identification, and zero-shot OOD robustness (not yet active; to be evaluated after baseline / BC+PPO benchmarks):
+
+1. **Residual RL Over `PID+` (`a = clip(a_base + delta_RL)`) — To Be Revised**
+   - **Idea:** Instead of predicting raw actuator commands from scratch, let `HVACGraceModel` output a bounded residual offset $\Delta a$ added on top of `PIDWaterResetPolicy` (`smart_buildings/baselines/pid_plus.py`).
+   - **Expected benefit:** Guarantees strong baseline comfort/economizer stability on unseen extreme buildings from step 0 while allowing the Graph RNN to pre-condition, coordinate across zones, and beat PID+.
+   - **Trade-off:** Ties inference to running `PIDWaterResetPolicy` alongside `HVACGraceModel` at every timestep; compare against pure BC warm-start (`BCConfig.enable_bc_pretrain=True`), which has zero inference dependency on PID+.
+
+2. **Self-Supervised Next-Step Temperature Prediction Auxiliary Loss on `GraphGRU` — To Be Revised**
+   - **Location:** `proposal_model/models/hvac_grace.py` + `proposal_model/rl/ppo.py`
+   - **Idea:** Add a lightweight linear prediction head $\hat{T}_v^{t+1} = f_{\text{pred}}(h_v^t, a_t)$ trained with MSE loss (`+ aux_coef * L_temp_pred`) alongside PPO.
+   - **Expected benefit:** Provides a dense, low-variance, per-zone, per-step supervised gradient directly into `GraphGRU`, accelerating identification of hidden building thermal mass (`envelope_capacity`), facade insulation (`facade_u`), and inter-zone wall coupling.
+
+3. **Additional Physics-Derived Node Features — To Be Revised**
+   - **Location:** `proposal_model/graph/features.py` (`NodeFeatureExtractor`)
+   - **Proposed features:**
+     - On `conditioned_zone`: temperature rate-of-change $\Delta T_v^t = T_v^t - T_v^{t-1}$ (instant thermal drift cue) and explicit signed deadband error.
+     - On `ahu`: economizer thermal advantage ($T_{\text{return\_mean}} - T_{\text{outside}}$) and worst-zone signed deadband error among served zones.
+
+4. **Already-Coded Config Ablations to Benchmark — To Be Revised**
+   - **Location:** `proposal_model/config.py`
+   - `ModelConfig.aggregation = "gat"` or `"max"` (prevents AHU nodes from averaging away a single outlier zone driving quadratic comfort regret).
+   - `GraphConfig.inject_outdoor_into_zones = True` (gives every zone direct visibility into `comfort_mode_now`, `comfort_mode_soon`, and `outside_air_temp` without multi-hop lag or outdoor-node gradient isolation).
+   - `PPOConfig.burn_in_steps = 8..16` (reduces hidden-state staleness across PPO epochs if later epochs show KL instability).
+
+5. **Tier 2 Safety Guardrail (Worst-Zone Emergency Wakeup) — To Be Revised**
+   - See `proposal_model/RULES.md` (**Rule T2-1**): forcing AHU/HWS ON if any occupied zone drifts $> 3.5\text{–}4.0\,\text{K}$ outside its deadband before crossing the `5 K` quadratic regret boundary.
